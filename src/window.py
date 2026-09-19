@@ -20,6 +20,7 @@ from ports_model import COL_PORTA as PCOL_PORTA
 from ports_model import COL_PROCESSO as PCOL_PROCESSO
 from ports_model import PortsTableModel
 from sampler import SamplerWorker, Snapshot
+from sysinfo_worker import SysInfoWorker
 from toolchains import comando_desinstalar
 from toolchains_worker import DeteccaoWorker, DesinstalacaoWorker, PacotesWorker
 
@@ -82,6 +83,11 @@ class MainWindow(QMainWindow):
         # QThread coletado pelo GC no meio da execução mata a thread; a lista
         # mantém a referência viva até o fim.
         self._workers_pacotes = []
+
+        # Estado da aba Sistema. Mesmo esquema da aba Toolchains: só coleta na
+        # primeira vez que a aba é aberta.
+        self._coletou_sistema = False
+        self._worker_sysinfo = None
 
         # ---------- gráficos ----------
         self.cpu_chart = LiveChart("CPU", "#4fc3f7")
@@ -178,11 +184,15 @@ class MainWindow(QMainWindow):
         # ---------- página Toolchains ----------
         pagina_tools = self._montar_pagina_toolchains()
 
+        # ---------- página Sistema ----------
+        pagina_sistema = self._montar_pagina_sistema()
+
         # ---------- montagem: barra lateral + páginas ----------
         self.paginas = QStackedWidget()
         self.paginas.addWidget(pagina_monitor)
         self.paginas.addWidget(pagina_portas)
         self.paginas.addWidget(pagina_tools)
+        self.paginas.addWidget(pagina_sistema)
 
         self.menu = self._montar_menu_lateral()
 
@@ -228,6 +238,7 @@ class MainWindow(QMainWindow):
         menu.addItem(QListWidgetItem("  Monitor"))
         menu.addItem(QListWidgetItem("  Ports"))
         menu.addItem(QListWidgetItem("  Toolchains"))
+        menu.addItem(QListWidgetItem("  Sistema"))
         menu.setCurrentRow(0)
         menu.setFixedWidth(150)
         menu.setFrameShape(QFrame.Shape.NoFrame)
@@ -375,6 +386,145 @@ class MainWindow(QMainWindow):
         layout.addLayout(corpo, stretch=1)
         return pagina
 
+    def _montar_pagina_sistema(self) -> QWidget:
+        """
+        Página com as configurações da máquina: CPU, placa-mãe, RAM, discos, GPU e SO.
+
+        Assim como a aba Toolchains, nada é coletado aqui — a consulta WMI custa
+        ~1-2 s e só roda quando a aba é aberta pela primeira vez (ver
+        _on_pagina_mudou), em thread própria para não travar a UI.
+        """
+        # Recursos em tempo real (CPU, RAM, disco, rede, bateria): vem do mesmo
+        # Snapshot que já alimenta o Monitor a cada 1 s (ver _on_snapshot), então
+        # não precisa de worker nem de coleta própria.
+        self.lbl_recursos = QLabel("Aguardando o primeiro snapshot…")
+        self.lbl_recursos.setWordWrap(True)
+        self.lbl_recursos.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.lbl_recursos.setStyleSheet(
+            "padding: 8px; background: #252526; border: 1px solid #3c3c3c;"
+        )
+
+        # Configurações estáticas (CPU, placa-mãe, RAM, discos, GPU, SO): custam
+        # ~1-2 s via WMI, então só são coletadas sob demanda (ver _coletar_sistema).
+        self.lbl_sistema = QLabel("Abrindo…")
+        self.lbl_sistema.setWordWrap(True)
+        self.lbl_sistema.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.lbl_sistema.setStyleSheet("padding: 8px;")
+
+        self.btn_atualizar_sistema = QPushButton("Atualizar")
+        self.btn_atualizar_sistema.clicked.connect(self._coletar_sistema)
+
+        topo = QHBoxLayout()
+        topo.addStretch(1)
+        topo.addWidget(self.btn_atualizar_sistema)
+
+        pagina = QWidget()
+        layout = QVBoxLayout(pagina)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(self.lbl_recursos)
+        layout.addLayout(topo)
+        layout.addWidget(self.lbl_sistema, stretch=1)
+        return pagina
+
+    # ---------- aba Sistema ----------
+
+    def _coletar_sistema(self) -> None:
+        if self._worker_sysinfo is not None:
+            return  # já em andamento
+        self.btn_atualizar_sistema.setEnabled(False)
+        self.lbl_sistema.setText("Coletando configurações da máquina…")
+
+        self._worker_sysinfo = SysInfoWorker(self)
+        self._worker_sysinfo.concluido.connect(self._on_sistema_coletado)
+        self._worker_sysinfo.start()
+
+    def _on_sistema_coletado(self, info) -> None:
+        self._worker_sysinfo = None
+        self.btn_atualizar_sistema.setEnabled(True)
+        self.lbl_sistema.setText(self._formatar_sistema(info))
+
+    @staticmethod
+    def _formatar_recursos(snap: Snapshot) -> str:
+        """Texto de uso de recursos em tempo real, a partir do Snapshot do sampler."""
+        def gb(valor_bytes: int) -> str:
+            return f"{valor_bytes / 1024**3:.1f} GB"
+
+        def taxa(bytes_por_s: float) -> str:
+            # KB/s até 1 MB/s, depois MB/s: KB/s com download a 20 MB/s vira um
+            # número de 5 dígitos difícil de ler de relance.
+            if bytes_por_s >= 1024**2:
+                return f"{bytes_por_s / 1024**2:.1f} MB/s"
+            return f"{bytes_por_s / 1024:.0f} KB/s"
+
+        linhas = [
+            "<b>Uso de recursos (ao vivo)</b>",
+            f"CPU: {snap.cpu_total:.0f}%",
+            f"RAM: {snap.ram_percent:.0f}%  ({gb(snap.ram_used)} / {gb(snap.ram_total)})",
+        ]
+        if snap.disco_total:
+            linhas.append(
+                f"Disco (sistema): {snap.disco_percent:.0f}%  "
+                f"({gb(snap.disco_used)} / {gb(snap.disco_total)})"
+            )
+        linhas.append(
+            f"Rede: ↓ {taxa(snap.rede_download_bps)}   ↑ {taxa(snap.rede_upload_bps)}"
+        )
+        if snap.bateria_percent is not None:
+            estado = "carregando" if snap.bateria_carregando else "na bateria"
+            linhas.append(f"Bateria: {snap.bateria_percent:.0f}%  ({estado})")
+        else:
+            linhas.append("Bateria: sem bateria detectada")
+
+        return "<br>".join(linhas)
+
+    @staticmethod
+    def _formatar_sistema(info) -> str:
+        """Monta o texto exibido na aba Sistema a partir de um SystemInfo."""
+        def gb(valor_bytes: int) -> str:
+            return f"{valor_bytes / 1024**3:.1f} GB"
+
+        linhas = [
+            "<b>Sistema Operacional</b>",
+            f"SO: {info.so}".rstrip(),
+            f"Versão: {info.versao_exibicao}" if info.versao_exibicao else "",
+            f"Edição: {info.edicao}" if info.edicao else "",
+            f"Build: {info.build}" if info.build else "",
+            f"Arquitetura: {info.arquitetura}",
+            f"Nome do computador: {info.hostname}",
+            "",
+            "<b>Processador</b>",
+            f"{info.cpu_nome}" if info.cpu_nome else "Desconhecido",
+            f"Núcleos: {info.cpu_nucleos_fisicos} físicos / "
+            f"{info.cpu_nucleos_logicos} lógicos",
+            f"Frequência máxima: {info.cpu_freq_mhz:.0f} MHz" if info.cpu_freq_mhz else "",
+            "",
+            "<b>Placa-mãe / BIOS</b>",
+            f"{info.placa_mae_fabricante} {info.placa_mae_modelo}".strip() or "Desconhecida",
+            f"BIOS: {info.bios_fabricante} {info.bios_versao}".strip(),
+            "",
+            "<b>Memória RAM</b>",
+            gb(info.ram_total) if info.ram_total else "Desconhecida",
+            "",
+            "<b>Placa(s) de vídeo</b>",
+        ]
+        if info.gpus:
+            for g in info.gpus:
+                memoria = f" — {gb(g.memoria)}" if g.memoria else ""
+                linhas.append(f"{g.nome}{memoria}")
+        else:
+            linhas.append("Nenhuma detectada.")
+
+        linhas.append("")
+        linhas.append("<b>Discos</b>")
+        if info.discos:
+            for d in info.discos:
+                interface = f" ({d.interface})" if d.interface else ""
+                linhas.append(f"{d.modelo} — {gb(d.tamanho)}{interface}")
+        else:
+            linhas.append("Nenhum detectado.")
+
+        return "<br>".join(linhas)
+
     # ---------- aba Toolchains ----------
 
     def _on_pagina_mudou(self, indice: int) -> None:
@@ -385,6 +535,9 @@ class MainWindow(QMainWindow):
         if indice == 2 and not self._detectou and self._worker_deteccao is None:
             self._detectou = True
             self._detectar_toolchains()
+        if indice == 3 and not self._coletou_sistema and self._worker_sysinfo is None:
+            self._coletou_sistema = True
+            self._coletar_sistema()
 
     def _detectar_toolchains(self) -> None:
         if self._worker_deteccao is not None:
@@ -604,6 +757,8 @@ class MainWindow(QMainWindow):
 
         self.lbl_status.setText(f"{len(snap.procs)} processos — atualiza a cada 1 s")
 
+        self.lbl_recursos.setText(self._formatar_recursos(snap))
+
     def _on_aba_categoria(self, indice: int) -> None:
         self.proxy.definir_categoria(self._CATS_ABA[indice])
         self.proxy.sort(self.proxy.sortColumn(), self.proxy.sortOrder())
@@ -745,7 +900,7 @@ class MainWindow(QMainWindow):
         # interrompidas no meio; esperar é o único caminho seguro. Sem isto, fechar
         # durante uma detecção deixaria o processo Python pendurado.
         for w in [self._worker_deteccao, self._worker_desinstalacao,
-                  *self._workers_pacotes]:
+                  self._worker_sysinfo, *self._workers_pacotes]:
             if w is not None and w.isRunning():
                 w.wait(5000)
         event.accept()

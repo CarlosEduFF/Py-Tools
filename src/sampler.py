@@ -7,7 +7,8 @@ Este módulo não importa nada de interface gráfica além do mínimo de QtCore
 
 from __future__ import annotations
 
-import time 
+import os
+import time
 from dataclasses import dataclass, replace
 
 import psutil
@@ -57,6 +58,13 @@ class Snapshot:
     procs: list[ProcInfo]
     portas: list[PortInfo]
     timestamp: float
+    disco_percent: float       # uso do disco do sistema (unidade do Windows), 0-100
+    disco_used: int            # bytes
+    disco_total: int           # bytes
+    rede_download_bps: float   # bytes/s desde o snapshot anterior
+    rede_upload_bps: float     # bytes/s desde o snapshot anterior
+    bateria_percent: float | None    # None = sem bateria (desktop)
+    bateria_carregando: bool | None
     
     
 class SamplerWorker(QThread):
@@ -95,7 +103,14 @@ class SamplerWorker(QThread):
         # já vistos, não com o de processos — algumas centenas de strings no pior
         # caso de uma sessão longa.
         self._desc_cache: dict[str, str] = {}
-        
+        # Bytes acumulados (contador de vida do SO) e o instante da leitura, para
+        # transformar o contador em taxa (bytes/s) a cada ciclo. psutil não oferece
+        # essa taxa pronta — só o total desde o boot.
+        self._net_anterior: tuple[int, int, float] | None = None
+        # Unidade onde o Windows está instalado, resolvida uma vez: não muda
+        # durante a execução e disk_usage() de outra unidade não interessa aqui.
+        self._unidade_sistema = os.environ.get("SystemDrive", "C:") + "\\"
+
     def stop(self):
         """
         Pede a parada. Chamado pela thread da UI ao fechar a janela.
@@ -296,6 +311,34 @@ class SamplerWorker(QThread):
             # vazia, mas o monitor de processos continua funcionando.
             portas = []
 
+        # Disco do sistema. Só o percentual/uso da unidade onde o Windows está
+        # instalado — é o que costuma faltar espaço e o que interessa no dia a dia.
+        try:
+            disco = psutil.disk_usage(self._unidade_sistema)
+            disco_percent, disco_used, disco_total = disco.percent, disco.used, disco.total
+        except OSError:
+            disco_percent, disco_used, disco_total = 0.0, 0, 0
+
+        # Rede: psutil só dá o contador acumulado desde o boot, então a taxa vem
+        # do delta contra a leitura anterior. Sem histórico (primeiro ciclo), a
+        # taxa fica em 0 — não há um "anterior" com que comparar.
+        agora = time.perf_counter()
+        net = psutil.net_io_counters()
+        download_bps = upload_bps = 0.0
+        if self._net_anterior is not None:
+            recv_ant, sent_ant, t_ant = self._net_anterior
+            dt = agora - t_ant
+            if dt > 0:
+                download_bps = max(0.0, (net.bytes_recv - recv_ant) / dt)
+                upload_bps = max(0.0, (net.bytes_sent - sent_ant) / dt)
+        self._net_anterior = (net.bytes_recv, net.bytes_sent, agora)
+
+        # Bateria: None em desktops e boa parte das VMs — sensors_battery() já
+        # devolve None nesses casos, sem levantar exceção.
+        bateria = psutil.sensors_battery()
+        bateria_percent = bateria.percent if bateria else None
+        bateria_carregando = bateria.power_plugged if bateria else None
+
         return Snapshot(
             cpu_total=cpu_total,
             ram_used=vm.used,
@@ -304,5 +347,12 @@ class SamplerWorker(QThread):
             procs=procs,
             portas=portas,
             timestamp=time.time(),
+            disco_percent=disco_percent,
+            disco_used=disco_used,
+            disco_total=disco_total,
+            rede_download_bps=download_bps,
+            rede_upload_bps=upload_bps,
+            bateria_percent=bateria_percent,
+            bateria_carregando=bateria_carregando,
         )
             
